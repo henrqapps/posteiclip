@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PosteiClip</title>
+</head>
+<body>
+  <h1>PosteiClip</h1>
+
+  <section id="auth-box">
+    <input id="email" type="email" placeholder="E-mail" />
+    <input id="password" type="password" placeholder="Senha" />
+    <button id="login-btn" type="button">Entrar</button>
+    <button id="connect-yt-btn" type="button" disabled>Conectar YouTube</button>
+    <p id="status">Desconectado</p>
+  </section>
+
+  <section id="schedule-box">
+    <input id="title" type="text" placeholder="Título do Short" />
+    <textarea id="caption" placeholder="Descrição / hashtags"></textarea>
+    <input id="video-file" type="file" accept="video/mp4,video/*" />
+    <label><input id="net-yt" type="checkbox" checked /> YouTube Shorts</label>
+    <input id="scheduled-at" type="datetime-local" />
+    <button id="enqueue-btn" type="button" disabled>Agendar</button>
+  </section>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, signInWithEmailAndPassword, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+    import { getFirestore, collection, addDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+    // 1) Configurações do PosteiClip
+    const FIREBASE_CONFIG = {
+      apiKey: "COLE_SUA_FIREBASE_API_KEY",
+      authDomain: "posteiclip.firebaseapp.com",
+      projectId: "posteiclip"
+    };
+
+    const GOOGLE_CLIENT_ID = "342782151018-tkgs89gfbfebqo7tsv51f4u2osqjnb6m.apps.googleusercontent.com";
+    const YT_WORKER_EXCHANGE_URL = "https://posteiclip-worker.henriquems633.workers.dev/auth/youtube/exchange";
+    const SUPABASE_URL = "https://fsvogipqajbwabomgtpz.supabase.co";
+    const SUPABASE_ANON_KEY = "COLE_SUA_SUPABASE_ANON_OU_PUBLISHABLE_KEY";
+
+    const app = initializeApp(FIREBASE_CONFIG);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    window.auth = auth;
+
+    const statusEl = document.getElementById("status");
+    const connectYtBtn = document.getElementById("connect-yt-btn");
+    const enqueueBtn = document.getElementById("enqueue-btn");
+
+    // 2) Login no Firebase
+    document.getElementById("login-btn").addEventListener("click", async () => {
+      const email = document.getElementById("email").value.trim();
+      const password = document.getElementById("password").value;
+      await signInWithEmailAndPassword(auth, email, password);
+    });
+
+    onAuthStateChanged(auth, async (user) => {
+      const logged = Boolean(user);
+      connectYtBtn.disabled = !logged;
+      enqueueBtn.disabled = !logged;
+      statusEl.textContent = logged ? `Logado: ${user.email}` : "Desconectado";
+
+      // 3) Retorno do OAuth do YouTube (?code=...)
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get("code");
+      if (logged && code) {
+        const redirectUri = `${window.location.origin}${window.location.pathname}`;
+        const res = await fetch(YT_WORKER_EXCHANGE_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, uid: user.uid, redirectUri })
+        });
+        const data = await res.json();
+        statusEl.textContent = res.ok
+          ? `YouTube conectado: ${data.channelTitle}`
+          : `Erro ao conectar YouTube: ${data.error || "falha"}`;
+        window.history.replaceState({}, document.title, redirectUri);
+      }
+    });
+
+    // 4) Botão Conectar YouTube
+    connectYtBtn.addEventListener("click", () => {
+      const redirectUri = `${window.location.origin}${window.location.pathname}`;
+      const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      authUrl.searchParams.set("client_id", GOOGLE_CLIENT_ID);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("access_type", "offline");
+      authUrl.searchParams.set("prompt", "consent");
+      authUrl.searchParams.set("scope", "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly");
+      window.location.href = authUrl.toString();
+    });
+
+    // 5) Upload no Supabase + gravação na fila do Firestore
+    async function enqueuePosteiClip({ file, title, caption, selectedNetworks, scheduledDate }) {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Utilizador não autenticado.");
+
+      const networkMap = {
+        "YouTube Shorts": "youtube",
+        "youtube": "youtube",
+        "TikTok": "tiktok",
+        "Instagram Reels": "instagram",
+        "X (Twitter)": "x"
+      };
+
+      const networks = [...new Set(
+        (selectedNetworks || [])
+          .map((n) => networkMap[n] || n.toLowerCase())
+          .filter(Boolean)
+      )];
+
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const storagePath = `${user.uid}/${Date.now()}_${safeName}`;
+
+      const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/videos/${storagePath}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          apikey: SUPABASE_ANON_KEY,
+          "Content-Type": file.type || "video/mp4",
+          "x-upsert": "true"
+        },
+        body: file
+      });
+
+      if (!uploadRes.ok) throw new Error("Falha no upload para o Supabase Storage.");
+
+      const videoUrl = `${SUPABASE_URL}/storage/v1/object/public/videos/${storagePath}`;
+      const nowIso = new Date().toISOString();
+      const scheduledIso = (scheduledDate ? new Date(scheduledDate) : new Date()).toISOString();
+
+      const payload = {
+        uid: user.uid,
+        storagePath,
+        videoUrl,
+        title: (title || caption || "Short PosteiClip").trim().slice(0, 100),
+        caption: (caption || "").trim(),
+        networks,
+        status: "pending",
+        createdAt: nowIso,
+        scheduledAt: scheduledIso
+      };
+
+      const docRef = await addDoc(collection(db, "queue"), payload);
+      return { id: docRef.id, ...payload };
+    }
+
+    document.getElementById("enqueue-btn").addEventListener("click", async () => {
+      const file = document.getElementById("video-file").files?.[0];
+      if (!file) return alert("Escolha um vídeo primeiro.");
+
+      const selectedNetworks = document.getElementById("net-yt").checked ? ["YouTube Shorts"] : [];
+      const res = await enqueuePosteiClip({
+        file,
+        title: document.getElementById("title").value,
+        caption: document.getElementById("caption").value,
+        selectedNetworks,
+        scheduledDate: document.getElementById("scheduled-at").value
+      });
+      statusEl.textContent = `Agendado na fila: ${res.id}`;
+    });
+  </script>
+</body>
+</html>
